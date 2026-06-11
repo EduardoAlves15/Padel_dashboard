@@ -33,6 +33,9 @@ PTS_SECOND_2D = np.ascontiguousarray(
 )
 FIELD_WIDTH_M = 10.0
 FIELD_LENGTH_M = 20.0
+#problema1
+ #adicionei um thershold de reprojection error ao critério de aceitação
+MAX_REPROJ_ERROR_PX =25.0
 ACTION_CLASSES = ["Backhand", "Dropshot", "Forehand", "Other", "Serve", "Smash"]
 
 # Collect geometry issues for debugging (triangulation / homography failures)
@@ -320,6 +323,8 @@ def run_detection_stage(
     ball_conf: float,
     imgsz: int,
 ) -> list[dict[str, Any]]:
+    global GEOMETRY_ISSUES
+    GEOMETRY_ISSUES.clear()
     ball_model = load_ball_model(ball_model_path)
     pose_model = load_pose_model(pose_model_path)
 
@@ -337,42 +342,51 @@ def run_detection_stage(
 
         ball_res_1 = ball_model.predict(img_main, conf=ball_conf, imgsz=imgsz, verbose=False)[0]
         ball_res_2 = ball_model.predict(img_second, conf=ball_conf, imgsz=imgsz, verbose=False)[0]
-
+        #problema 2
         if len(ball_res_1.boxes) > 0 and len(ball_res_2.boxes) > 0:
-            p1 = ball_res_1.boxes.xywh.cpu().numpy()[0][:2]
-            p2 = ball_res_2.boxes.xywh.cpu().numpy()[0][:2]
-            try:
-                ball_3d = triangulate_point(p1, p2)
-            except Exception:
-                ball_3d = np.array([np.nan, np.nan, np.nan], dtype=np.float32)
+            pts1 = ball_res_1.boxes.xywh.cpu().numpy()[:, :2]
+            pts2 = ball_res_2.boxes.xywh.cpu().numpy()[:, :2]
+            best_ball_3d= None
+            best_error = float('inf')
+            best_p1= best_p2= None
 
-            # validate by reprojection error for logging, but keep a finite triangulation
-            # so the refinement stage still has data to smooth/interpolate.
-            accept = np.isfinite(ball_3d).all() and 0 <= float(ball_3d[2]) <= 15
-            e1 = e2 = float('nan')
-            if accept:
-                try:
-                    e1, e2 = reprojection_error_2view(ball_3d, p1, p2)
-                except Exception:
-                    e1 = e2 = float('nan')
-
-            if accept:
-                frame_data["ball_3d"] = ball_3d.tolist()
+            for candidate_p1 in pts1:
+                for candidate_p2 in pts2:
+                    try:
+                        candidate_3d= triangulate_point(candidate_p1, candidate_p2)
+                    except:
+                        continue
+                    if not (np.isfinite(candidate_3d).all() and 0 <= float(candidate_3d[2]) <= 7):
+                        continue
+                    try:
+                        e1, e2 = reprojection_error_2view(candidate_3d, candidate_p1, candidate_p2)
+                    except Exception:
+                        continue
+                    if not np.isfinite(e1) or not np.isfinite(e2):
+                        continue
+                    
+                    error=max(e1, e2)
+                    if error < best_error:
+                        best_error= error
+                        best_ball_3d= candidate_3d
+                        best_p1= candidate_p1
+                        best_p2= candidate_p2
+            if best_ball_3d is not None and best_error<= MAX_REPROJ_ERROR_PX:
+                frame_data["ball_3d"] = best_ball_3d.tolist()
             else:
-                # leave as None to be interpolated by refinement stage
                 frame_data["ball_3d"] = None
-                # record details for debugging
-                try:
-                    GEOMETRY_ISSUES.append({
-                        "type": "triangulation_invalid",
-                        "frame": int(frame_idx),
-                        "p1": [float(p1[0]), float(p1[1])],
-                        "p2": [float(p2[0]), float(p2[1])],
-                        "triangulated": [None if not np.isfinite(x) else float(x) for x in ball_3d.tolist()],
-                        "reproj_error": [None if not np.isfinite(ball_3d).all() else float(e1), None if not np.isfinite(ball_3d).all() else float(e2)],
-                    })
-                except Exception:
-                    pass
+                if best_ball_3d is not None:
+                    try:
+                        GEOMETRY_ISSUES.append({
+                            "type": "triangulation_invalid",
+                            "frame": int(frame_idx),
+                            "p1": best_p1.tolist(),
+                            "p2": best_p2.tolist(),
+                            "triangulated": best_ball_3d.tolist(),
+                            "reproj_error": [float(best_error), float(best_error)],
+                        })
+                    except Exception:
+                        pass
 
         pose_res = pose_model.track(img_main, persist=True, imgsz=imgsz, verbose=False)[0]
         if pose_res.boxes.id is not None and pose_res.keypoints is not None:
@@ -527,14 +541,13 @@ def analyze_stage(clean_data: list[dict[str, Any]], action_model_path: str, thre
     all_ids = [player["id"] for frame in clean_data for player in frame["players"]]
     top_ids = [item[0] for item in pd.Series(all_ids).value_counts().head(4).items()]
     buffers = {player_id: [] for player_id in top_ids}
+    last_action = {player_id: {"action": "Neutro", "frame": -30, "peak_conf": 0.0} for player_id in top_ids}
 
     final_report: list[dict[str, Any]] = []
     for idx, frame in enumerate(clean_data):
         ball = np.asarray(frame["ball"], dtype=np.float32)
         ball_prev = np.asarray(clean_data[max(idx - 1, 0)]["ball"], dtype=np.float32)
         speed = float(np.linalg.norm(ball - ball_prev) * fps * 3.6)
-        # Keep the final report physically plausible; extreme spikes are usually
-        # interpolation or tracking artifacts rather than real padel shots.
         if not np.isfinite(speed):
             speed = float("nan")
         elif speed > 160.0:
@@ -554,7 +567,6 @@ def analyze_stage(clean_data: list[dict[str, Any]], action_model_path: str, thre
             if player["id"] not in top_ids:
                 continue
 
-            # prefer explicit metric positions produced by the refinement stage
             position = None
             if player.get("pos_m") is not None:
                 posm = player.get("pos_m")
@@ -583,9 +595,28 @@ def analyze_stage(clean_data: list[dict[str, Any]], action_model_path: str, thre
                     buffers[player["id"]].pop(0)
                 if len(buffers[player["id"]]) == 30:
                     prediction = action_model.predict(np.array([buffers[player["id"]]]), verbose=0)[0]
-                    if float(np.max(prediction)) >= threshold:
-                        action = ACTION_CLASSES[int(np.argmax(prediction))]
-                        confidence = float(np.max(prediction))
+                    best_conf = float(np.max(prediction))
+                    best_action = ACTION_CLASSES[int(np.argmax(prediction))]
+
+                    if best_conf >= threshold:
+                        prev = last_action[player["id"]]
+                        frames_since_last = idx - prev["frame"]
+                        same_action = best_action == prev["action"]
+
+                        if same_action and frames_since_last < 30:
+                            # mesmo gesto em curso — só regista se for novo pico de confiança
+                            if best_conf > prev["peak_conf"]:
+                                action = best_action
+                                confidence = best_conf
+                                last_action[player["id"]] = {"action": best_action, "frame": idx, "peak_conf": best_conf}
+                            else:
+                                # confiança a descer — gesto a terminar
+                                action = "Neutro"
+                        else:
+                            # gesto novo ou passou tempo suficiente
+                            action = best_action
+                            confidence = best_conf
+                            last_action[player["id"]] = {"action": best_action, "frame": idx, "peak_conf": best_conf}
                     else:
                         action = "Neutro"
 
