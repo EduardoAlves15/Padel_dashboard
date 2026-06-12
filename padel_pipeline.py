@@ -5,6 +5,18 @@ import tempfile
 from pathlib import Path
 from typing import Any, Iterable
 
+import os
+os.environ["OPENCV_IO_ENABLE_OPENEXR"] = "0"
+
+# Force headless by uninstalling cv2 GUI backend at runtime
+import subprocess, sys
+subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "opencv-python"], 
+               capture_output=True)
+subprocess.run([sys.executable, "-m", "pip", "install", "--quiet",
+                "opencv-python-headless==4.10.0.84"], 
+               capture_output=True)
+
+
 import cv2
 import matplotlib.pyplot as plt
 import numpy as np
